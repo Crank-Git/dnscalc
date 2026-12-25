@@ -460,6 +460,8 @@ func TestDNSEscapedNames(t *testing.T) {
 				{"2 tet 3.calc.test", "16"},
 				{"(2 + 3) * 4.calc.test", "20"},
 				{"lp.2+3.rp*(4).calc.test", "20"},
+				{"(2.plus.3).times.4.calc.test", "20"},
+				{"4.times.(2.plus.3).calc.test", "20"},
 				{"(1).5.calc.test", "error: unexpected token"},
 				{"2;3.calc.test", "error: unexpected token"},
 				{`2\\3.calc.test`, "error: unexpected token"},

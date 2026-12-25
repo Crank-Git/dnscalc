@@ -19,15 +19,17 @@ import (
 //     must become "1.5*2", i.e. a decimal point.
 //
 // Concretely, a "." is a decimal point only when the character before it
-// AND the character after it are both digits; otherwise (when either
-// neighbour is a letter) it is a separator that joins two tokens. So:
+// AND the character after it are both digits. When either neighbor is a
+// letter it is a separator that joins two tokens. Anything else is an error.
+// So:
 //
 //	"1.5*2" -> ["1.5", "*", "2"]      (dot between digits -> decimal)
 //	"2.plus.3" -> ["2", "plus", "3"]  (dot between digit and letter -> sep)
+//	"(2).plus" -> ["(", "2", ")", "plus"]  (dot next to a letter -> sep)
 //
 // Word aliases are case-insensitive and resolved after lowercasing.
 // Resolvers may randomize case with 0x20 (per RFC 4343), so we lowercase
-// the whole expression before tokenising.
+// the whole expression before tokenizing.
 //
 // Tokens: number (*big.Float), operator (+ - * / ^), paren ( ) and word
 // alias (plus minus times over pow tet lp rp). Unknown words are an error.
@@ -193,21 +195,19 @@ func tokenize(expr string) ([]token, error) {
 	return toks, nil
 }
 
-// isSepDot reports whether the '.' at index i joins two word/number tokens
-// (a separator) rather than forming a decimal point. It is a separator when
-// both neighbours are alphanumeric and at least one of them is a letter.
+// isSepDot reports whether the '.' at index i joins two tokens (a separator)
+// rather than forming a decimal point. It is a separator when at least one
+// neighbor is a letter and neither is another dot.
 func isSepDot(s string, i int) bool {
 	if i == 0 || i+1 >= len(s) {
 		return false
 	}
 	a, b := s[i-1], s[i+1]
-	alNum := isWordOrDigit(a) && isWordOrDigit(b)
-	letOrDig := isDigit(a) && isDigit(b)
-	return alNum && !letOrDig
+	return (isWordChar(a) || isWordChar(b)) && a != '.' && b != '.'
 }
 
 // isDecimalDot reports whether the '.' at index i is a decimal point, i.e.
-// both neighbours are digits.
+// both neighbors are digits.
 func isDecimalDot(s string, i int) bool {
 	if i == 0 || i+1 >= len(s) {
 		return false
@@ -218,11 +218,6 @@ func isDecimalDot(s string, i int) bool {
 // isDigit reports whether c is an ASCII digit.
 func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
-}
-
-// isWordOrDigit reports whether c is a letter, digit, or underscore.
-func isWordOrDigit(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || isDigit(c) || c == '_'
 }
 
 // isWordChar reports whether c can begin a word alias.
@@ -266,7 +261,8 @@ func readWord(s string, i int) (string, int) {
 }
 
 // formatResult renders a result per decision 5: integral values print
-// without a decimal point ("14", "-4") via (*big.Float).Int(); everything
+// without a decimal point ("14", "-4") via (*big.Float).Int(), or via
+// formatRound when they are a round number but for rounding noise; everything
 // else prints outputDigits significant digits, trailing zeros trimmed
 // (big.Float 'g', outputDigits).
 //
@@ -285,8 +281,10 @@ func formatResult(f *big.Float) (string, error) {
 		if digits := int(float64(e2-1)*math.Log10(2)) + 1; digits > maxResultDigits {
 			return "", fmt.Errorf("%w (at least %d digits)", errResultTooLarge, digits)
 		}
-		i, _ := f.Int(new(big.Int))
-		s = i.String()
+		if s = formatRound(f); s == "" {
+			i, _ := f.Int(new(big.Int))
+			s = i.String()
+		}
 	case e2 < -tinyFormatBits:
 		s = formatTiny(f)
 	default:
@@ -296,6 +294,26 @@ func formatResult(f *big.Float) (string, error) {
 		return "", fmt.Errorf("%w (%d digits)", errResultTooLarge, len(s))
 	}
 	return s, nil
+}
+
+// formatRound returns the integer f as outputDigits digits followed by zeros
+// if that is within rounding noise of f, and "" if it is not. An integer past
+// 2^prec that needs the whole mantissa has been rounded, so 10^600 is stored
+// slightly below its true value and in full would print as 999...; the last
+// 10 bits are taken as noise. Exact values such as 2^5000 are never changed.
+func formatRound(f *big.Float) string {
+	e2 := f.MantExp(nil)
+	if e2 <= prec || f.MinPrec() <= prec-64 {
+		return ""
+	}
+	s := f.Text('e', outputDigits-1) // e.g. "1.000e+600"
+	r, _ := newBig().SetString(s)
+	if d := r.Sub(r, f); d.Sign() != 0 && d.MantExp(nil) > e2-prec+10 {
+		return ""
+	}
+	i := strings.LastIndexByte(s, 'e')
+	exp, _ := strconv.Atoi(s[i+1:])
+	return strings.Replace(s[:i], ".", "", 1) + strings.Repeat("0", exp-(outputDigits-1))
 }
 
 // formatTiny formats a small non-zero f in scientific notation without

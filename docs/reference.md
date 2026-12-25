@@ -88,7 +88,9 @@ $ dig @127.0.0.1 -p 8053 +short TXT '2.plus.3.calc.test'
   precision, so results are exact only while the true value needs ≤ 1024
   significant bits (~309 decimal digits for a general integer). Larger
   integers are rounded to 1024-bit precision and still printed in full — the
-  leading ~309 digits are right and the rest are not. Powers of two stay
+  leading ~309 digits are right and the rest are not. One that is a round
+  number but for that rounding prints as the round number (`10^600` is 1 and
+  600 zeros). Powers of two stay
   exact at any magnitude (their mantissa is a single bit), so `2^199313`
   (60000 digits) is exact but `2^199316` is rejected only by the output cap.
 

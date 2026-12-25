@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"math/big"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -89,6 +90,59 @@ func TestPrecisionBitLimit(t *testing.T) {
 	// cap, so it prints in full -- just not correctly past ~309 digits.
 	if s, err := formatResult(evalFloat(t, "3^648")); err != nil || len(s) != 310 {
 		t.Fatalf("formatResult(3^648) = %q (%d digits), %v", s, len(s), err)
+	}
+}
+
+// TestRoundIntegersPrintClean checks an integer past 2^1024 that is within
+// rounding noise of a 300-digit number followed by zeros prints as that
+// number: 10^600 is not a run of nines.
+func TestRoundIntegersPrintClean(t *testing.T) {
+	zeros := func(s string, n int) string { return s + strings.Repeat("0", n) }
+	for n := 300; n <= 2000; n++ {
+		expr := "10^" + strconv.Itoa(n)
+		if got := mustFormat(t, evalFloat(t, expr)); got != zeros("1", n) {
+			t.Fatalf("%s = %d digits, %.12s...; want 1 and %d zeros", expr, len(got), got, n)
+		}
+	}
+	for expr, want := range map[string]string{
+		"100^300":                 zeros("1", 600),
+		"0-10^600":                zeros("-1", 600),
+		"3*10^500":                zeros("3", 500),
+		"1.5*10^600":              zeros("15", 599),
+		"10^400*10^300/10^50":     zeros("1", 650),
+		"(10^450)^100":            zeros("1", 45000),
+		"10^500.5*10^99.5":        zeros("1", 600),
+		"10^600+1":                zeros("1", 600),
+		"10^59999":                zeros("1", 59999), // exactly the output cap
+		"123456789^2*10^700/10^2": zeros("15241578750190521", 698),
+	} {
+		if got, err := evalWithin(t, expr, costLimit); err != nil || got != want {
+			t.Errorf("%s = %d digits, %.24s..., %v; want %d digits, %.24s...", expr, len(got), got, err, len(want), want)
+		}
+	}
+	if _, err := evalWithin(t, "10^60000", costLimit); !errors.Is(err, errResultTooLarge) {
+		t.Errorf("10^60000 (60001 digits): err = %v, want errResultTooLarge", err)
+	}
+}
+
+// TestExactIntegersUntouched checks integers past 2^1024 that are exact, or
+// are not near a round number, still print every digit they hold.
+func TestExactIntegersUntouched(t *testing.T) {
+	for n := uint(1000); n <= 12000; n++ {
+		for _, m := range []int64{1, 3, 12345} {
+			want := new(big.Int).Lsh(big.NewInt(m), n)
+			f := newBig().SetInt(want)
+			if got := mustFormat(t, f); got != want.String() {
+				t.Fatalf("%d*2^%d: %.20s..., want %.20s...", m, n, got, want)
+			}
+		}
+	}
+	for n := 640; n <= 3000; n++ {
+		f := evalFloat(t, "3^"+strconv.Itoa(n))
+		want, _ := f.Int(nil)
+		if got := mustFormat(t, f); got != want.String() {
+			t.Fatalf("3^%d is not printed in full", n)
+		}
 	}
 }
 
