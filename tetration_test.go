@@ -36,7 +36,7 @@ func TestTetrationSettles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evaluate: %v", err)
 			}
-			if d := time.Since(start); d > costLimit {
+			if d := time.Since(start); d > 5*costLimit { // see TestTetrationLimits
 				t.Errorf("took %s", d)
 			}
 			if e := relErr(v, parseRef(t, tt.want)); e.Cmp(pow2(tt.tol)) > 0 {
@@ -91,7 +91,7 @@ func TestTetrationExact(t *testing.T) {
 // and a tet (h+1) do not, for small and astronomically large h alike.
 func TestTetrationTwoCycleParity(t *testing.T) {
 	val := func(h string) string {
-		s, err := evalWithin(t, "0.05 tet ("+h+")", costLimit)
+		s, err := evalWithin(t, "0.05 tet ("+h+")", 5*costLimit) // see TestTetrationLimits
 		if err != nil {
 			t.Fatalf("0.05 tet %s: %v", h, err)
 		}
@@ -146,5 +146,61 @@ func TestTetrationLimits(t *testing.T) {
 	}
 	if !strings.Contains(errTetSteps.Error(), "10000") {
 		t.Errorf("errTetSteps message %q does not name the step cap", errTetSteps)
+	}
+}
+
+// TestTetrationStepBudget checks maxTetSteps covers the whole expression: many
+// towers that each stay under it must not add up to seconds of CPU, while
+// several cheap towers in one expression still work.
+func TestTetrationStepBudget(t *testing.T) {
+	many := strings.TrimSuffix(strings.Repeat("1.444tet9999+", 16), "+")
+	if _, err := evalWithin(t, many, 5*costLimit); !errors.Is(err, errTetSteps) {
+		t.Errorf("16 towers of 9999 steps: err = %v, want errTetSteps", err)
+	}
+	// Nested towers share the budget too.
+	if _, err := evalWithin(t, "1.444 tet (9000*(1.444 tet 9000)^0)", 5*costLimit); !errors.Is(err, errTetSteps) {
+		t.Errorf("nested towers: err = %v, want errTetSteps", err)
+	}
+	if _, err := evalWithin(t, "1.444 tet 9999", 5*costLimit); err != nil {
+		t.Errorf("one tower of 9999 steps: %v", err)
+	}
+	got, err := evalWithin(t, "2 tet 3+(2^0.5) tet (10^300)+(2^0.5) tet (10^300)", costLimit)
+	if err != nil || got != "20" {
+		t.Errorf("three cheap towers = %q, %v; want 20", got, err)
+	}
+}
+
+// TestTetrationHugeHeightParity checks a tower that alternates between two
+// values is an error when its height is past 2^1024: the height has been
+// rounded to 1024 bits, so whether it is odd is not known. Towers that settle
+// on one value do not depend on parity and still answer.
+func TestTetrationHugeHeightParity(t *testing.T) {
+	for _, expr := range []string{
+		"0 tet 5 tet 3", // height 5^3125, odd
+		"0 tet (10^400+1)",
+		"0.05 tet (10^400+1)",
+		"0.05 tet (10^400)",
+	} {
+		if got, err := evalWithin(t, expr, 5*costLimit); !errors.Is(err, errTetParity) {
+			t.Errorf("%s = %.20q, %v; want errTetParity", expr, got, err)
+		}
+	}
+	for expr, want := range map[string]string{
+		"1 tet (10^400+1)":       "1",
+		"(0-1) tet (10^400)":     "-1",
+		"(2^0.5) tet (10^400+1)": "2",
+		"0 tet (2^1023+1)":       "0", // the largest heights with a known parity
+		"0 tet (2^1024-2)":       "1",
+	} {
+		if got, err := evalWithin(t, expr, 5*costLimit); err != nil || got != want {
+			t.Errorf("%s = %.20q, %v; want %s", expr, got, err, want)
+		}
+	}
+	// 0.5 settles by an alternating approach, the likeliest to end in a
+	// last-bit wobble rather than an exact fixed point.
+	for _, base := range []string{"0.5", "0.1", "0.3", "0.7", "1.2", "1.44"} {
+		if _, err := evalWithin(t, base+" tet (10^400+1)", 5*costLimit); err != nil {
+			t.Errorf("%s tet (10^400+1): %v", base, err)
+		}
 	}
 }

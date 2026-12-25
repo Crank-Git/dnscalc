@@ -22,14 +22,23 @@ handler panics, so one query could take the server down (#9).
   that it is `result too large` / `result too small`, checked as soon as an
   operation produces the value.
 - A power is estimated (`exp·log2|base|`) before it is computed, and a result
-  far outside the range is rejected without computing it. Bases 0 and ±1 are
-  answered directly for any exponent.
+  far outside the range is rejected without computing it. For a base near 1
+  the estimate uses |base|-1, since float64 cannot tell such a base from 1.
+  Bases 0 and ±1 are answered directly for any exponent.
 - The range is deliberately wider than the output cap (60000 characters), so
   intermediates such as `2^1000000/2^999990` still work.
 
 Why: without a bound a single query could compute millions of digits or
 allocate hundreds of MB before any other limit applied (#13). The bound keeps
 every operation and every format cheap.
+
+## Integer powers
+
+- Computed by repeated squaring with one guard bit per squaring on top of the
+  1024 + 64, and rounded to 1024 bits once, at the end.
+
+Why: each squaring doubles the relative error so far. At exactly 1024 bits
+`(1+2^-1000)^(2^1000)` had 154 correct digits.
 
 ## Non-integer powers
 
@@ -66,16 +75,22 @@ returned 0 for small ones (#15).
     the tower alternates between two values; the parity of the remaining
     height picks one (`0 tet n` alternates 1, 0, 1, ...; bases below
     e^-e ≈ 0.066 settle into a genuine 2-cycle).
-- At most 10000 steps (`maxTetSteps`, about a quarter second). A tower that
-  has not finished, settled or left the value range by then is
-  `tetration does not settle within 10000 steps`. Only bases very close to
-  e^(1/e) ≈ 1.4447 or e^-e ≈ 0.066 (e.g. 1.444, 0.07) get there.
+    A height past 2^1024 has been rounded, so its parity is not known: a
+    tower that alternates is then
+    `tetration height too large to tell odd from even`.
+- At most 10000 steps (`maxTetSteps`, about a quarter second) for all the
+  towers in one expression together. Going over is
+  `tetration needs more than 10000 steps`. A single tower gets there only
+  with a base close to e^(1/e) ≈ 1.4447 or e^-e ≈ 0.066 (e.g. 1.444, or 0.06
+  to 0.09).
 
 Why: the original rule ("if result > 200000 return too large, base-
 independent; never analyze feasibility") only stopped towers that grew. Every
 base between e^-e and e^(1/e), plus 0 and -1, stays bounded, so
 `1 tet 99999999` or `0.5 tet (10^300)` looped for minutes or forever (#17).
-Settled towers now return in milliseconds with the right value.
+Settled towers now return in milliseconds with the right value. The step limit
+is per expression because 16 towers fit in one query, and a limit per tower let
+that query take seconds.
 
 ## DNS answers
 

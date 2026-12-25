@@ -147,6 +147,16 @@ func TestMagnitudeBound(t *testing.T) {
 		{"(1+2^-1000)^(2^3000)", "", errResultTooLarge},
 		{"2^0.5^(0-2000)", "", errResultTooLarge},
 
+		// Bases within float64 rounding of 1 are estimated from |base|-1: far
+		// out of range is an error, not a hang, a 0 or an infinity.
+		{"1.0000000000000001^10^99.5", "", errResultTooLarge},
+		{"0.99999999999999999999^10^300.5", "", errResultTooSmall},
+		{"1.0000000000000001^10^27", "", errResultTooLarge},
+		{"0.99999999999999999^10^27", "", errResultTooSmall},
+		{"1/0.99999999999999999^10^27", "", errResultTooSmall},
+		{"(0-1.0000000000000001)^10^27", "", errResultTooLarge},
+		{"1.0000000000000001^(0-10^27)", "", errResultTooSmall},
+
 		// Just outside / inside the bound.
 		{"2^1048576", "", errResultTooLarge},
 		{"2^-1048577", "", errResultTooSmall},

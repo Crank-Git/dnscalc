@@ -23,8 +23,8 @@ Hand-written recursive-descent parser over `*big.Float` at 1024-bit precision
   (i.e. `2^(3 tet 2)`). The height must be a non-negative integer. Towers
   that settle return for any height: `1 tet (10^300)` is `1`,
   `(2^0.5) tet (10^300)` is `2`, `0.5 tet (10^300)` is `0.641185744…`,
-  and `0 tet n` alternates `1, 0`. A tower is limited to 10000 steps; see
-  `DECISIONS.md` for the full rules.
+  and `0 tet n` alternates `1, 0`. An expression is limited to 10000 tower
+  steps; see `DECISIONS.md` for the full rules.
 - Precedence, low to high: `+ -`, then `* /`, then unary `-`, then `^`, then
   `tet`, then parentheses/atoms.
 
@@ -67,8 +67,10 @@ $ dig @127.0.0.1 -p 8053 +short TXT '2.plus.3.calc.test'
 - A negative base with a non-integer exponent (`(0-2)^0.5`) has no real
   result and returns `error: result is not a real number`; `0^-1` is a
   division by zero.
-- **Tetration** is limited to 10000 power steps (about a quarter second);
-  see `DECISIONS.md`.
+- **Tetration** is limited to 10000 power steps (about a quarter second) per
+  expression, counting every tower in it. A tower that alternates between two
+  values, such as `0 tet n`, is an error when its height is past 2^1024. See
+  `DECISIONS.md`.
 - **Output cap.** The result string is capped at **60000 characters**
   (`maxResultDigits`); a longer one returns `error: result too large` rather
   than overflowing the packet. This keeps the whole DNS message under the

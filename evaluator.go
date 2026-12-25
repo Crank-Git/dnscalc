@@ -64,10 +64,11 @@ const maxMagnitudeBits = 1 << 20
 // the square of its binary exponent (2^-200000 takes over a second).
 const tinyFormatBits = 1100
 
-// maxTetSteps caps the power steps one tetration may take (DECISIONS.md),
-// bounding a tower at roughly a quarter second of CPU. Towers settle well
-// within it (2^0.5: ~900 steps, 1.44: ~5400, 0.05: ~7300); only bases very
-// close to e^(1/e) ~ 1.4447 or e^-e ~ 0.066, such as 1.444 or 0.07, reach it.
+// maxTetSteps caps the power steps all the towers in one expression may take
+// together (DECISIONS.md), bounding them at roughly a quarter second of CPU.
+// Most towers settle within it (2^0.5: ~900 steps, 1.44: ~5400, 0.05: ~7300);
+// bases close to e^(1/e) ~ 1.4447 or e^-e ~ 0.066, such as 1.444, 0.07 or
+// 0.08, do not.
 const maxTetSteps = 10000
 
 var (
@@ -82,7 +83,8 @@ var (
 	errResultTooLarge = errors.New("result too large")
 	errResultTooSmall = errors.New("result too small")
 	errTetHeight      = errors.New("tetration height must be a non-negative integer")
-	errTetSteps       = errors.New("tetration does not settle within 10000 steps")
+	errTetSteps       = errors.New("tetration needs more than 10000 steps")
+	errTetParity      = errors.New("tetration height too large to tell odd from even")
 	errNotReal        = errors.New("result is not a real number")
 )
 
