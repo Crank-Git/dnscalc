@@ -83,7 +83,7 @@ $ dig @127.0.0.1 -p 8053 +short TXT '1/0.calc.test'
 ```
 
 An invalid expression still answers `NOERROR`, with the reason in the TXT record. Every
-query logs one line on the server:
+query logs one line on the server, with a long result cut to its first 80 characters:
 
 ```
 2026/01/01 12:00:00 qname=2+3*4.calc.test. qtype=TXT rcode=NOERROR result=14
@@ -94,7 +94,7 @@ query logs one line on the server:
 | Flag | Default | Meaning |
 |---|---|---|
 | `-listen` | `127.0.0.1:8053` | Address to serve on (`host:port`). |
-| `-zone` | `calc.test.` | Zone suffix the expressions hang under. Any case, trailing dot optional. |
+| `-zone` | `calc.test.` | Zone suffix the expressions hang under. Any case, trailing dot optional; not the root. |
 
 The expression is every label before the zone, joined with `.`. A `.` between two digits
 is a decimal point, and a `.` between two words is a separator, so `1.5*2.calc.test` is

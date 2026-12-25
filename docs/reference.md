@@ -80,9 +80,10 @@ $ dig @127.0.0.1 -p 8053 +short TXT '2.plus.3.calc.test'
   longer result is split into consecutive strings of one TXT record
   (`dig +short` prints them as `"…" "…"`; join them to get the number). Over
   UDP the reply is sized to the client's buffer, 512 bytes or its EDNS0
-  size; an answer that does not fit comes back empty with TC set and clients
-  such as `dig` retry over TCP automatically. A 60000-digit answer with a
-  200-byte query name is about 60.5 KB over TCP.
+  size, up to 1232 bytes; an answer that does not fit comes back empty with
+  TC set and clients such as `dig` retry over TCP automatically. A 60000-digit
+  answer with a 200-byte query name is about 60.5 KB over TCP. A TCP client
+  that takes more than 30 seconds to accept an answer is disconnected.
 - **Precision ceiling.** The core is a single `*big.Float` at 1024-bit
   precision, so results are exact only while the true value needs ≤ 1024
   significant bits (~309 decimal digits for a general integer). Larger
@@ -108,11 +109,13 @@ small the number is.
 |-----------------------------------------|-----------|------------------------------------------|
 | TXT, valid expression under the zone    | NOERROR   | TXT `<result>`, TTL 3600                 |
 | TXT, invalid expression under the zone  | NOERROR   | TXT `error: <reason>`, TTL 60            |
+| ANY under the zone                      | NOERROR   | same as TXT                              |
 | other qtype under the zone              | NOERROR   | empty answer (NODATA), zone SOA in authority |
 | SOA at the zone apex                    | NOERROR   | the zone SOA                             |
-| name outside the zone                   | REFUSED   | —                                        |
+| name outside the zone, or class not IN  | REFUSED   | —                                        |
+| EDNS version other than 0               | BADVERS   | —                                        |
 | internal error (handler panic)          | SERVFAIL  | —                                        |
 
 Responses set the AA flag. A UDP reply too large for the client's buffer
 has TC set and no answer; retry over TCP. A query with EDNS0 gets an OPT
-record back.
+record back, with its DO bit copied.

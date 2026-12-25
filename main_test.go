@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"log"
 	"math/big"
 	"net"
 	"strconv"
@@ -32,7 +35,8 @@ func startServerWith(t *testing.T, h dns.Handler, network string) (port int, cle
 		if err != nil {
 			t.Fatalf("ListenUDP: %v", err)
 		}
-		srv = &dns.Server{PacketConn: conn, Handler: h}
+		srv = newUDPServer(h)
+		srv.PacketConn = conn
 		go func() {
 			if err := srv.ActivateAndServe(); err != nil {
 				t.Errorf("ActivateAndServe: %v", err)
@@ -45,7 +49,7 @@ func startServerWith(t *testing.T, h dns.Handler, network string) (port int, cle
 		if err != nil {
 			t.Fatalf("Listen tcp: %v", err)
 		}
-		srv = &dns.Server{Listener: ln, Handler: h}
+		srv = newTCPServer(ln, h, tcpWriteTimeout)
 		go func() {
 			if err := srv.ActivateAndServe(); err != nil {
 				t.Errorf("ActivateAndServe: %v", err)
@@ -237,7 +241,7 @@ func TestRecoverHandler(t *testing.T) {
 				if r.Rcode != dns.RcodeServerFailure {
 					t.Fatalf("query %d: rcode = %s, want SERVFAIL", i, dns.RcodeToString[r.Rcode])
 				}
-				if r.Id == 0 || len(r.Question) != 1 || r.Question[0].Name != "2+3.calc.test." {
+				if len(r.Question) != 1 || r.Question[0].Name != "2+3.calc.test." {
 					t.Fatalf("query %d: reply does not echo the question: %v", i, r)
 				}
 			}
@@ -314,12 +318,13 @@ func TestDNSLongResults(t *testing.T) {
 		qname     string
 		want      string
 		plainFits bool // fits a 512-byte UDP reply
-		ednsFits  bool // fits a 4096-byte EDNS0 UDP reply
+		ednsFits  bool // fits maxUDPSize, whatever larger size EDNS0 offers
 	}{
 		{"2^800.calc.test", pow2(800), true, true},
 		{"2^900.calc.test", pow2(900), true, true},
 		{"1/3.calc.test", "0." + strings.Repeat("3", 300), true, true},
-		{"2^5000.calc.test", pow2(5000), false, true},
+		{"2^3000.calc.test", pow2(3000), false, true},
+		{"2^5000.calc.test", pow2(5000), false, false},
 		{"2^199313.calc.test", pow2(199313), false, false},
 		{longName, pow2(199313), false, false},
 	}
@@ -543,6 +548,230 @@ func TestAnswer(t *testing.T) {
 	for _, tt := range tests {
 		if msg, ttl := answer(tt.expr); msg != tt.msg || ttl != tt.ttl {
 			t.Errorf("answer(%q) = %q, %d; want %q, %d", tt.expr, msg, ttl, tt.msg, tt.ttl)
+		}
+	}
+}
+
+// TestUDPReplySizeCap checks no UDP reply is larger than maxUDPSize, however
+// large a buffer the client offers: past that it is truncated with TC. The
+// source address of a UDP query can be forged, so the size of the reply is
+// what a forged query could aim at someone else.
+func TestUDPReplySizeCap(t *testing.T) {
+	port, cleanup := startServer(t, "calc.test.", "udp")
+	defer cleanup()
+	for _, size := range []uint16{1232, 4096, 16384, 65535} {
+		for _, name := range []string{"2^5000.calc.test", "2^40000.calc.test", "2^199313.calc.test"} {
+			r := exchange(t, "udp", port, name, size)
+			if !r.Truncated || len(r.Answer) != 0 || r.Len() > maxUDPSize {
+				t.Errorf("%s with a %d-byte buffer: TC=%v, %d answers, %d bytes; want TC and at most %d bytes",
+					name, size, r.Truncated, len(r.Answer), r.Len(), maxUDPSize)
+			}
+		}
+	}
+	if opt := exchange(t, "udp", port, "2+3.calc.test", 4096).IsEdns0(); opt == nil || opt.UDPSize() != maxUDPSize {
+		t.Errorf("reply OPT = %v, want one advertising %d", opt, maxUDPSize)
+	}
+}
+
+// TestUDPLargeQuery checks datagrams over 512 bytes are read whole: a valid
+// query is answered and garbage is survived. On Windows a datagram larger
+// than the read buffer is a read error, which stops the server.
+func TestUDPLargeQuery(t *testing.T) {
+	port, cleanup := startServer(t, "calc.test.", "udp")
+	defer cleanup()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+
+	conn, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, n := range []int{513, 4097, 9000} {
+		if _, err := conn.Write(bytes.Repeat([]byte{0xff}, n)); err != nil {
+			t.Fatalf("send %d bytes: %v", n, err)
+		}
+	}
+
+	m := new(dns.Msg)
+	m.SetQuestion("2+3.calc.test.", dns.TypeTXT)
+	m.SetEdns0(4096, false)
+	opt := m.IsEdns0()
+	opt.Option = append(opt.Option, &dns.EDNS0_PADDING{Padding: make([]byte, 600)})
+	c := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
+	r, _, err := c.Exchange(m, addr)
+	if err != nil {
+		t.Fatalf("%d-byte query: %v", m.Len(), err)
+	}
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || txt(t, r.Answer[0]) != "5" {
+		t.Errorf("%d-byte query: rcode %s, %d answers; want 5", m.Len(), dns.RcodeToString[r.Rcode], len(r.Answer))
+	}
+}
+
+// TestTCPStalledReader checks a TCP client that sends queries but does not
+// read the answers is disconnected after the write timeout instead of holding
+// the connection for as long as it likes.
+func TestTCPStalledReader(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newTCPServer(ln, newHandler("calc.test."), 300*time.Millisecond)
+	go srv.ActivateAndServe()
+	defer srv.Shutdown()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.(*net.TCPConn).SetReadBuffer(4096)
+
+	const queries, answer = 100, 60000
+	m := new(dns.Msg)
+	m.SetQuestion("2^199313.calc.test.", dns.TypeTXT)
+	dc := &dns.Conn{Conn: conn}
+	for i := 0; i < queries; i++ {
+		if err := dc.WriteMsg(m); err != nil {
+			t.Fatalf("query %d: %v", i, err)
+		}
+	}
+	time.Sleep(1500 * time.Millisecond) // well past the write timeout
+
+	// Whatever was buffered may still arrive; the rest must not.
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	n, err := io.Copy(io.Discard, conn)
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("connection still open after the write timeout (%d bytes read)", n)
+	}
+	if n >= queries*answer {
+		t.Fatalf("read all %d answers; the stalled connection was never closed", queries)
+	}
+}
+
+// captureLog returns what the log package writes while f runs.
+func captureLog(f func()) string {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	f()
+	log.SetOutput(old)
+	return buf.String()
+}
+
+// TestLogLineBounded checks a long result is logged as its first characters
+// and its length, not in full, and a short one as is.
+func TestLogLineBounded(t *testing.T) {
+	port, cleanup := startServer(t, "calc.test.", "udp")
+	defer cleanup()
+	line := captureLog(func() { exchange(t, "udp", port, "2^199313.calc.test", 0) })
+	want := "result=" + new(big.Int).Lsh(big.NewInt(1), 199313).String()[:maxLogResult] + "... (60000 characters)\n"
+	if !strings.HasSuffix(line, want) || strings.Count(line, "\n") != 1 {
+		t.Errorf("logged %d bytes (%.200q), want one line ending in %q", len(line), line, want)
+	}
+	if line := captureLog(func() { exchange(t, "udp", port, "2+3*4.calc.test", 0) }); !strings.HasSuffix(line, " result=14\n") {
+		t.Errorf("logged %q, want it to end in result=14", line)
+	}
+}
+
+// TestDNSAny checks ANY is answered with the TXT record. NODATA for ANY would
+// tell a resolver the name has no records at all, TXT included.
+func TestDNSAny(t *testing.T) {
+	port, cleanup := startServer(t, "calc.test.", "udp")
+	defer cleanup()
+	r := query(t, port, "2+3.calc.test", dns.TypeANY)
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || len(r.Ns) != 0 {
+		t.Fatalf("rcode %s, %d answers, %d authority; want one TXT", dns.RcodeToString[r.Rcode], len(r.Answer), len(r.Ns))
+	}
+	if got := txt(t, r.Answer[0]); got != "5" {
+		t.Errorf("TXT %q, want 5", got)
+	}
+}
+
+// TestDNSClass checks only class IN is served.
+func TestDNSClass(t *testing.T) {
+	port, cleanup := startServer(t, "calc.test.", "udp")
+	defer cleanup()
+	for _, class := range []uint16{dns.ClassCHAOS, dns.ClassHESIOD, dns.ClassANY} {
+		for _, qtype := range []uint16{dns.TypeTXT, dns.TypeA, dns.TypeSOA} {
+			m := new(dns.Msg)
+			m.SetQuestion("calc.test.", qtype)
+			m.Question[0].Qclass = class
+			c := &dns.Client{Timeout: 3 * time.Second}
+			r, _, err := c.Exchange(m, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Rcode != dns.RcodeRefused || len(r.Answer) != 0 || len(r.Ns) != 0 {
+				t.Errorf("%s %s: rcode %s, %d answers, %d authority; want REFUSED", dns.ClassToString[class],
+					dns.TypeToString[qtype], dns.RcodeToString[r.Rcode], len(r.Answer), len(r.Ns))
+			}
+		}
+	}
+}
+
+// TestDNSEscapedDotOutsideZone checks a name whose label merely ends in the
+// text of the zone, "2+3.calc" under "test", is outside it.
+func TestDNSEscapedDotOutsideZone(t *testing.T) {
+	port, cleanup := startServer(t, "calc.test.", "udp")
+	defer cleanup()
+	for _, qtype := range []uint16{dns.TypeTXT, dns.TypeA} {
+		if r := query(t, port, `2+3\.calc.test`, qtype); r.Rcode != dns.RcodeRefused {
+			t.Errorf("%s: rcode %s, want REFUSED", dns.TypeToString[qtype], dns.RcodeToString[r.Rcode])
+		}
+	}
+	// An escaped dot inside the expression is still a plain dot.
+	if r := query(t, port, `1\.5*2.calc.test`, dns.TypeTXT); len(r.Answer) != 1 || txt(t, r.Answer[0]) != "3" {
+		t.Errorf(`1\.5*2: %v, want 3`, r)
+	}
+}
+
+// TestDNSEDNS checks the parts of EDNS0 a reply must mirror: an unknown
+// version is BADVERS, the DO bit is copied, and SERVFAIL carries AA and OPT
+// like every other reply.
+func TestDNSEDNS(t *testing.T) {
+	send := func(h dns.Handler, version uint8, do bool) *dns.Msg {
+		t.Helper()
+		port, cleanup := startServerWith(t, h, "udp")
+		defer cleanup()
+		m := new(dns.Msg)
+		m.SetQuestion("2+3.calc.test.", dns.TypeTXT)
+		m.SetEdns0(1232, do)
+		m.IsEdns0().SetVersion(version)
+		c := &dns.Client{Timeout: 3 * time.Second}
+		r, _, err := c.Exchange(m, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.IsEdns0() == nil {
+			t.Fatalf("version %d, DO %v: reply has no OPT record", version, do)
+		}
+		return r
+	}
+	h := newHandler("calc.test.")
+	if r := send(h, 1, false); r.Rcode != dns.RcodeBadVers || len(r.Answer) != 0 || r.IsEdns0().Version() != 0 {
+		t.Errorf("version 1: rcode %d, %d answers, OPT version %d; want BADVERS with version 0", r.Rcode, len(r.Answer), r.IsEdns0().Version())
+	}
+	for _, do := range []bool{false, true} {
+		if r := send(h, 0, do); r.IsEdns0().Do() != do || len(r.Answer) != 1 {
+			t.Errorf("DO=%v: reply has DO=%v and %d answers", do, r.IsEdns0().Do(), len(r.Answer))
+		}
+	}
+	if r := send(recoverHandler{next: panicHandler{}}, 0, false); r.Rcode != dns.RcodeServerFailure || !r.Authoritative {
+		t.Errorf("panic: rcode %s, AA=%v; want SERVFAIL with AA", dns.RcodeToString[r.Rcode], r.Authoritative)
+	}
+}
+
+func TestCheckZone(t *testing.T) {
+	label := strings.Repeat("a", 60) + "."
+	for _, zone := range []string{"calc.test.", "calc.test", "Calc.Test", "test", label + label + label + strings.Repeat("a", 59) + "."} {
+		if err := checkZone(zone); err != nil {
+			t.Errorf("checkZone(%q) = %v, want nil", zone, err)
+		}
+	}
+	// The last one is a valid name with no room left for hostmaster.<zone>.
+	for _, zone := range []string{"", ".", "calc..test", ".calc.test", strings.Repeat("a", 64) + ".test", label + label + label + strings.Repeat("a", 60) + "."} {
+		if err := checkZone(zone); err == nil {
+			t.Errorf("checkZone(%q) = nil, want an error", zone)
 		}
 	}
 }
