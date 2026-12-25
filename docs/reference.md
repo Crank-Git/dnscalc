@@ -23,8 +23,8 @@ Hand-written recursive-descent parser over `*big.Float` at 1024-bit precision
   (i.e. `2^(3 tet 2)`). The height must be a non-negative integer. Towers
   that settle return for any height: `1 tet (10^300)` is `1`,
   `(2^0.5) tet (10^300)` is `2`, `0.5 tet (10^300)` is `0.641185744…`,
-  and `0 tet n` alternates `1, 0`. A tower is limited to 10000 steps; see
-  `DECISIONS.md` for the full rules.
+  and `0 tet n` alternates `1, 0`. An expression is limited to 10000 tower
+  steps; see `DECISIONS.md` for the full rules.
 - Precedence, low to high: `+ -`, then `* /`, then unary `-`, then `^`, then
   `tet`, then parentheses/atoms.
 
@@ -67,8 +67,10 @@ $ dig @127.0.0.1 -p 8053 +short TXT '2.plus.3.calc.test'
 - A negative base with a non-integer exponent (`(0-2)^0.5`) has no real
   result and returns `error: result is not a real number`; `0^-1` is a
   division by zero.
-- **Tetration** is limited to 10000 power steps (about a quarter second);
-  see `DECISIONS.md`.
+- **Tetration** is limited to 10000 power steps (about a quarter second) per
+  expression, counting every tower in it. A tower that alternates between two
+  values, such as `0 tet n`, is an error when its height is past 2^1024. See
+  `DECISIONS.md`.
 - **Output cap.** The result string is capped at **60000 characters**
   (`maxResultDigits`); a longer one returns `error: result too large` rather
   than overflowing the packet. This keeps the whole DNS message under the
@@ -78,14 +80,17 @@ $ dig @127.0.0.1 -p 8053 +short TXT '2.plus.3.calc.test'
   longer result is split into consecutive strings of one TXT record
   (`dig +short` prints them as `"…" "…"`; join them to get the number). Over
   UDP the reply is sized to the client's buffer, 512 bytes or its EDNS0
-  size; an answer that does not fit comes back empty with TC set and clients
-  such as `dig` retry over TCP automatically. A 60000-digit answer with a
-  200-byte query name is about 60.5 KB over TCP.
+  size, up to 1232 bytes; an answer that does not fit comes back empty with
+  TC set and clients such as `dig` retry over TCP automatically. A 60000-digit
+  answer with a 200-byte query name is about 60.5 KB over TCP. A TCP client
+  that takes more than 30 seconds to accept an answer is disconnected.
 - **Precision ceiling.** The core is a single `*big.Float` at 1024-bit
   precision, so results are exact only while the true value needs ≤ 1024
   significant bits (~309 decimal digits for a general integer). Larger
   integers are rounded to 1024-bit precision and still printed in full — the
-  leading ~309 digits are right and the rest are not. Powers of two stay
+  leading ~309 digits are right and the rest are not. One that is a round
+  number but for that rounding prints as the round number (`10^600` is 1 and
+  600 zeros). Powers of two stay
   exact at any magnitude (their mantissa is a single bit), so `2^199313`
   (60000 digits) is exact but `2^199316` is rejected only by the output cap.
 
@@ -106,11 +111,13 @@ small the number is.
 |-----------------------------------------|-----------|------------------------------------------|
 | TXT, valid expression under the zone    | NOERROR   | TXT `<result>`, TTL 3600                 |
 | TXT, invalid expression under the zone  | NOERROR   | TXT `error: <reason>`, TTL 60            |
+| ANY under the zone                      | NOERROR   | same as TXT                              |
 | other qtype under the zone              | NOERROR   | empty answer (NODATA), zone SOA in authority |
 | SOA at the zone apex                    | NOERROR   | the zone SOA                             |
-| name outside the zone                   | REFUSED   | —                                        |
+| name outside the zone, or class not IN  | REFUSED   | —                                        |
+| EDNS version other than 0               | BADVERS   | —                                        |
 | internal error (handler panic)          | SERVFAIL  | —                                        |
 
 Responses set the AA flag. A UDP reply too large for the client's buffer
 has TC set and no answer; retry over TCP. A query with EDNS0 gets an OPT
-record back.
+record back, with its DO bit copied.

@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mustFormat formats a result and fails the test if formatting errors (e.g.
@@ -90,6 +92,18 @@ func TestEvaluate(t *testing.T) {
 		{"0x20 parens", "LP.2.Plus.3.Rp.TIMES.4", "20", nil},
 		{"0x20 tet", "2.TeT.3", "16", nil},
 		{"0x20 unknown word", "2.FoO.3", "", errUnknownWord},
+
+		// a dot between a word and a parenthesis or operator is a separator
+		{"paren dot word", "(2.plus.3).times.4", "20", nil},
+		{"word dot paren", "4.times.(2.plus.3)", "20", nil},
+		{"word dot paren both sides", "(2+3).times.(1+1)", "10", nil},
+		{"operator dot word", "2*.lp.3+4.rp", "14", nil},
+		{"paren dot number", "(1).5", "", errBadToken},
+		{"number dot paren", "5.(1)", "", errBadToken},
+		{"two dots", "2.plus..3", "", errBadToken},
+		{"two dots before word", "2..plus.3", "", errBadToken},
+		{"dot first", ".plus.3", "", errBadToken},
+		{"dot last", "(2).", "", errBadToken},
 
 		// decimals via separator
 		{"decimal via labels", "1.5*2", "3", nil},
@@ -203,9 +217,10 @@ func TestTokenizerDotRule(t *testing.T) {
 		numTokens  int
 		firstIsNum bool
 	}{
-		{"1.5*2", 3, true},    // [1.5, *, 2]
-		{"2.plus.3", 3, true}, // [2, plus, 3]
-		{"1.5.2", 0, false},   // error: bad number
+		{"1.5*2", 3, true},       // [1.5, *, 2]
+		{"2.plus.3", 3, true},    // [2, plus, 3]
+		{"(2).plus.3", 5, false}, // [(, 2, ), plus, 3]
+		{"1.5.2", 0, false},      // error: bad number
 	}
 	for _, tt := range tests {
 		toks, err := tokenize(tt.expr)
@@ -269,17 +284,24 @@ func TestParenDepthGuard(t *testing.T) {
 }
 
 // FuzzEvaluate is the fuzz target (M1): evaluate and formatResult must never
-// panic, and an error from formatResult may only be the output cap.
+// panic or hang, and an error from formatResult may only be the output cap.
 func FuzzEvaluate(f *testing.F) {
 	for _, seed := range []string{
 		"2+3*4", "1.5*2", "1/0", "2.plus.3", "-2^2", "2^3^2", "(2+3)*4", "pow.2",
 		"lp.2.plus.3.rp.times.4", "2.TeT.3", "2 tet 2 tet 2", "(0-2)^0.5",
 		"0*2^2^31", "2^2^31-2^2^31", "0^(0-1)", "(0-2) tet 3", "1/3",
 		"--5", "2^-1", "1.5.2", ".5", "2.", "((((1))))", "2^200000",
+		"1.0000000000000001^10^99.5", "0.99999999999999999^10^27",
 	} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
+		// The fuzzer itself does not notice an input that never returns: it
+		// passes when -fuzztime runs out. Crash instead.
+		hang := time.AfterFunc(5*costLimit, func() {
+			panic(fmt.Sprintf("evaluate+format(%q) still running after %s", s, 5*costLimit))
+		})
+		defer hang.Stop()
 		v, err := evaluate(s)
 		if err != nil {
 			return
