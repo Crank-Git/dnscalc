@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -15,6 +18,18 @@ const (
 	ttlValid = 3600
 	ttlError = 60
 )
+
+// maxUDPSize caps a UDP reply, whatever larger buffer the client offers, and
+// is the size replies advertise. 1232 fits one unfragmented packet; it also
+// limits how much a query with a forged source address can aim at someone else.
+const maxUDPSize = 1232
+
+// tcpWriteTimeout is how long a TCP client may take to accept one answer
+// before it is disconnected.
+const tcpWriteTimeout = 30 * time.Second
+
+// maxLogResult is how many characters of a result the log line shows.
+const maxLogResult = 80
 
 // handler evaluates math expressions served under a configurable zone.
 type handler struct {
@@ -40,10 +55,20 @@ func (h *handler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 	q := req.Question[0]
 	qname := q.Name
 
-	// Name outside the zone -> REFUSED. Names compare case-insensitively:
-	// resolvers using 0x20 randomize the case of every query.
+	// Unknown EDNS version -> BADVERS (RFC 6891).
+	if opt := req.IsEdns0(); opt != nil && opt.Version() != 0 {
+		m.Rcode = dns.RcodeBadVers
+		log.Printf("qname=%s qtype=%s rcode=BADVERS result=-\n", qname, dns.TypeToString[q.Qtype])
+		writeReply(w, req, m)
+		return
+	}
+
+	// Class other than IN, or a name outside the zone -> REFUSED. Names
+	// compare case-insensitively: resolvers using 0x20 randomize the case of
+	// every query. They compare label by label: "2+3\.calc.test." is under
+	// "test.", not "calc.test.".
 	lname := strings.ToLower(qname)
-	if lname != h.zone && !strings.HasSuffix(lname, "."+h.zone) {
+	if q.Qclass != dns.ClassINET || !dns.IsSubDomain(h.zone, lname) {
 		m.Rcode = dns.RcodeRefused
 		log.Printf("qname=%s qtype=%s rcode=%s result=-\n", qname, dns.TypeToString[q.Qtype], dns.RcodeToString[m.Rcode])
 		writeReply(w, req, m)
@@ -60,8 +85,9 @@ func (h *handler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	// Non-TXT under the zone -> NOERROR, empty answer (NODATA), with the
 	// SOA in the authority section so resolvers can cache the negative
-	// answer.
-	if q.Qtype != dns.TypeTXT {
+	// answer. ANY gets the TXT record: a cached NODATA for ANY means the name
+	// has no records of any type.
+	if q.Qtype != dns.TypeTXT && q.Qtype != dns.TypeANY {
 		m.Ns = []dns.RR{h.soa()}
 		log.Printf("qname=%s qtype=%s rcode=%s result=-\n", qname, dns.TypeToString[q.Qtype], dns.RcodeToString[m.Rcode])
 		writeReply(w, req, m)
@@ -79,6 +105,9 @@ func (h *handler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: ttl},
 		Txt: splitTXT(msg),
 	}}
+	if len(msg) > maxLogResult {
+		msg = fmt.Sprintf("%s... (%d characters)", msg[:maxLogResult], len(msg))
+	}
 	log.Printf("qname=%s qtype=%s rcode=%s result=%s\n", qname, dns.TypeToString[q.Qtype], dns.RcodeToString[m.Rcode], msg)
 	writeReply(w, req, m)
 }
@@ -153,10 +182,10 @@ func splitTXT(s string) []string {
 }
 
 // writeReply sends m, sized for the transport. Over UDP the reply must fit
-// the client's buffer: 512 bytes, or the EDNS0 size it advertised (an OPT
-// record is echoed back). An answer that does not fit is dropped and TC set,
-// so the client retries over TCP, which carries up to 65535 bytes. A failed
-// write is logged.
+// the client's buffer: 512 bytes, or the EDNS0 size it advertised up to
+// maxUDPSize (an OPT record is sent back, with the client's DO bit). An answer
+// that does not fit is dropped and TC set, so the client retries over TCP,
+// which carries up to 65535 bytes. A failed write is logged.
 func writeReply(w dns.ResponseWriter, req, m *dns.Msg) {
 	_, udp := w.RemoteAddr().(*net.UDPAddr)
 	size := dns.MaxMsgSize
@@ -164,9 +193,9 @@ func writeReply(w dns.ResponseWriter, req, m *dns.Msg) {
 		size = dns.MinMsgSize
 	}
 	if opt := req.IsEdns0(); opt != nil {
-		m.SetEdns0(dns.DefaultMsgSize, false)
+		m.SetEdns0(maxUDPSize, opt.Do())
 		if udp && int(opt.UDPSize()) > size {
-			size = int(opt.UDPSize())
+			size = min(int(opt.UDPSize()), maxUDPSize)
 		}
 	}
 	m.Truncate(size)
@@ -187,7 +216,8 @@ func (h recoverHandler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 			log.Printf("panic serving %v: %v", req.Question, r)
 			m := new(dns.Msg)
 			m.SetRcode(req, dns.RcodeServerFailure)
-			w.WriteMsg(m)
+			m.Authoritative = true
+			writeReply(w, req, m)
 		}
 	}()
 	h.next.ServeDNS(w, req)
@@ -199,15 +229,80 @@ func newHandler(zone string) dns.Handler {
 	return recoverHandler{next: &handler{zone: strings.ToLower(dns.Fqdn(zone))}}
 }
 
+// checkZone rejects a -zone the server cannot serve: the root, a malformed
+// name, or one too long for the SOA's hostmaster.<zone> to be a valid name.
+func checkZone(zone string) error {
+	if dns.Fqdn(zone) == "." {
+		return errors.New("must name a zone below the root")
+	}
+	// Pack into 255 bytes, the most a name may take on the wire.
+	if _, err := dns.PackDomainName("hostmaster."+dns.Fqdn(zone), make([]byte, 255), 0, nil, false); err != nil {
+		return errors.New("not a valid domain name, or too long")
+	}
+	return nil
+}
+
+// newUDPServer returns a UDP server for h, without an address. It reads
+// datagrams of any size: the default buffer is 512 bytes, and on Windows a
+// larger datagram is then a read error that stops the server.
+func newUDPServer(h dns.Handler) *dns.Server {
+	return &dns.Server{Net: "udp", Handler: h, UDPSize: dns.MaxMsgSize}
+}
+
+// newTCPServer returns a TCP server for h on ln that disconnects a client
+// taking longer than timeout to accept an answer. miekg/dns has a
+// WriteTimeout field but does not use it.
+func newTCPServer(ln net.Listener, h dns.Handler, timeout time.Duration) *dns.Server {
+	return &dns.Server{Net: "tcp", Listener: deadlineListener{ln, timeout}, Handler: h}
+}
+
+// deadlineListener makes every connection it accepts a deadlineConn.
+type deadlineListener struct {
+	net.Listener
+	timeout time.Duration
+}
+
+func (l deadlineListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return deadlineConn{c, l.timeout}, nil
+}
+
+// deadlineConn gives every write timeout to finish, and closes the connection
+// when one fails.
+type deadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c deadlineConn) Write(b []byte) (int, error) {
+	c.SetWriteDeadline(time.Now().Add(c.timeout))
+	n, err := c.Conn.Write(b)
+	if err != nil {
+		c.Close()
+	}
+	return n, err
+}
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8053", "address to serve on (host:port)")
 	zone := flag.String("zone", "calc.test.", "zone suffix that expressions hang under")
 	flag.Parse()
 
+	if err := checkZone(*zone); err != nil {
+		log.Fatalf("invalid -zone %q: %v", *zone, err)
+	}
 	h := newHandler(*zone)
 
-	udp := &dns.Server{Addr: *listen, Net: "udp", Handler: h}
-	tcp := &dns.Server{Addr: *listen, Net: "tcp", Handler: h}
+	udp := newUDPServer(h)
+	udp.Addr = *listen
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("TCP server failed: %v", err)
+	}
+	tcp := newTCPServer(ln, h, tcpWriteTimeout)
 
 	go func() {
 		if err := udp.ListenAndServe(); err != nil {
@@ -215,7 +310,7 @@ func main() {
 		}
 	}()
 	go func() {
-		if err := tcp.ListenAndServe(); err != nil {
+		if err := tcp.ActivateAndServe(); err != nil {
 			log.Fatalf("TCP server failed: %v", err)
 		}
 	}()

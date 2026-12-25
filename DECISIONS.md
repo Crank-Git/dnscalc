@@ -100,10 +100,25 @@ that query take seconds.
 - The expression is the name before the zone with presentation escapes
   undone (`\(` → `(`, `\DDD` → that byte), so parentheses and spaces work in
   names (#23).
+- A name is under the zone label by label, not as text: `2+3\.calc.test` is
+  the labels `2+3.calc` and `test`, so it is outside `calc.test`. Classes
+  other than IN are REFUSED too.
 - A result longer than 255 bytes is split into consecutive strings of one
   TXT record. Over UDP the reply is sized to the client's buffer (512, or
-  its EDNS0 size, with OPT echoed); an answer that does not fit is dropped
-  with TC set so the client retries over TCP (#19).
+  its EDNS0 size, but at most 1232 bytes); an answer that does not fit is
+  dropped with TC set so the client retries over TCP (#19). Why 1232: larger
+  datagrams get fragmented or, on macOS, not sent at all, and the source of a
+  UDP query can be forged, so a large reply could be aimed at someone else.
+- A TCP client gets 30 seconds to accept each answer and is then
+  disconnected, so one that never reads cannot hold its connection open.
+- The log shows the first 80 characters of a result and its length. Why: a
+  36-byte query could otherwise add 60 KB to the log.
+- ANY is answered like TXT. Why: NODATA for ANY tells a resolver that the
+  name has no records of any type, and it may cache that for TXT as well.
+- EDNS0: a query with an OPT record gets one back with the DO bit copied; a
+  version other than 0 is BADVERS.
+- The server does not start with a `-zone` it cannot serve (the root, a
+  malformed name, or one longer than 243 characters).
 - NODATA answers carry the zone SOA in the authority section, minimum TTL
   60, so resolvers can cache them; an SOA query at the apex is answered
   (#25).

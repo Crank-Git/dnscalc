@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"math/big"
 	"net"
 	"os"
@@ -165,7 +166,9 @@ func TestE2EDig(t *testing.T) {
 		{[]string{"TXT", `((1+2)*\(3+4\)).calc.test`}, "21"},
 		{[]string{"TXT", "1/3.calc.test"}, "0." + strings.Repeat("3", 300)},
 		{[]string{"TXT", "2^5000.calc.test"}, pow2(5000)},                  // UDP truncated, dig retries TCP
-		{[]string{"+bufsize=4096", "TXT", "2^5000.calc.test"}, pow2(5000)}, // fits EDNS0 UDP
+		{[]string{"+bufsize=1232", "TXT", "2^3000.calc.test"}, pow2(3000)}, // fits EDNS0 UDP
+		// Larger than macOS sends in one datagram: must be truncated, not lost.
+		{[]string{"+bufsize=16384", "TXT", "2^40000.calc.test"}, pow2(40000)},
 		{[]string{"+tcp", "TXT", "2^199313.calc.test"}, pow2(199313)},
 		{[]string{"TXT", "2^199313.calc.test"}, pow2(199313)},
 	}
@@ -180,5 +183,25 @@ func TestE2EDig(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("dig %v: got %d chars (%.40q), want %d", tt.args, len(got), got, len(tt.want))
 		}
+	}
+}
+
+// TestE2EBadZone checks the binary refuses to start with a zone it cannot
+// serve, instead of starting and misbehaving.
+func TestE2EBadZone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping e2e in -short mode")
+	}
+	bin := filepath.Join(t.TempDir(), "dnscalc")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build binary: %v\n%s", err, out)
+	}
+	for _, zone := range []string{"", ".", "calc..test"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, bin, "-listen", "127.0.0.1:0", "-zone", zone).CombinedOutput()
+		if ctx.Err() != nil || err == nil || !strings.Contains(string(out), "invalid -zone") {
+			t.Errorf("-zone %q: err %v, timed out %v, output %q; want it to exit naming the flag", zone, err, ctx.Err() != nil, out)
+		}
+		cancel()
 	}
 }
