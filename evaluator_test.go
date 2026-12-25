@@ -93,6 +93,18 @@ func TestEvaluate(t *testing.T) {
 		{"0x20 tet", "2.TeT.3", "16", nil},
 		{"0x20 unknown word", "2.FoO.3", "", errUnknownWord},
 
+		// a dot between a word and a parenthesis or operator is a separator
+		{"paren dot word", "(2.plus.3).times.4", "20", nil},
+		{"word dot paren", "4.times.(2.plus.3)", "20", nil},
+		{"word dot paren both sides", "(2+3).times.(1+1)", "10", nil},
+		{"operator dot word", "2*.lp.3+4.rp", "14", nil},
+		{"paren dot number", "(1).5", "", errBadToken},
+		{"number dot paren", "5.(1)", "", errBadToken},
+		{"two dots", "2.plus..3", "", errBadToken},
+		{"two dots before word", "2..plus.3", "", errBadToken},
+		{"dot first", ".plus.3", "", errBadToken},
+		{"dot last", "(2).", "", errBadToken},
+
 		// decimals via separator
 		{"decimal via labels", "1.5*2", "3", nil},
 
@@ -205,9 +217,10 @@ func TestTokenizerDotRule(t *testing.T) {
 		numTokens  int
 		firstIsNum bool
 	}{
-		{"1.5*2", 3, true},    // [1.5, *, 2]
-		{"2.plus.3", 3, true}, // [2, plus, 3]
-		{"1.5.2", 0, false},   // error: bad number
+		{"1.5*2", 3, true},       // [1.5, *, 2]
+		{"2.plus.3", 3, true},    // [2, plus, 3]
+		{"(2).plus.3", 5, false}, // [(, 2, ), plus, 3]
+		{"1.5.2", 0, false},      // error: bad number
 	}
 	for _, tt := range tests {
 		toks, err := tokenize(tt.expr)

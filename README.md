@@ -97,7 +97,7 @@ query logs one line on the server, with a long result cut to its first 80 charac
 | `-zone` | `calc.test.` | Zone suffix the expressions hang under. Any case, trailing dot optional; not the root. |
 
 The expression is every label before the zone, joined with `.`. A `.` between two digits
-is a decimal point, and a `.` between two words is a separator, so `1.5*2.calc.test` is
+is a decimal point, and a `.` next to a word is a separator, so `1.5*2.calc.test` is
 `1.5*2` and `2.plus.3.calc.test` is `2.plus.3`.
 
 Parentheses and spaces work directly in names. `dig` escapes them on the way out and the

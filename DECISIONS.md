@@ -51,7 +51,10 @@ returned 0 for small ones (#15).
 
 ## Output digits
 
-- Integers print in full (up to the output cap).
+- Integers print in full (up to the output cap). One past 2^1024 that has
+  been rounded, and is within the last 10 bits of a 300-digit number followed
+  by zeros, prints as that number: `10^600` is 1 and 600 zeros, not a run of
+  nines.
 - Everything else prints 300 significant digits, trailing zeros trimmed. A
   1024-bit mantissa holds ~308 digits; dropping the last few hides last-bit
   rounding noise, so `8^(1/3)` is `2` and `0.1+0.2` is `0.3`.
@@ -91,6 +94,12 @@ base between e^-e and e^(1/e), plus 0 and -1, stays bounded, so
 Settled towers now return in milliseconds with the right value. The step limit
 is per expression because 16 towers fit in one query, and a limit per tower let
 that query take seconds.
+
+## Dots
+
+- The labels before the zone are joined with `.`. Between two digits it is a
+  decimal point; next to a letter it separates two tokens, so
+  `(2.plus.3).times.4` works; anywhere else it is an error.
 
 ## DNS answers
 
