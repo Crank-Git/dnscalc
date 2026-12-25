@@ -17,8 +17,9 @@ package main
 // 2 tet 4 = 65536.
 //
 // Powers are computed by powBig: an integer exponent uses binary
-// exponentiation (exact for powers of small integers, e.g. 2^80000000); a
-// non-integer exponent is e^(exp·ln base) at full precision (bigmath.go).
+// exponentiation (exact while the result fits 1024 significant bits, so
+// 2^1000000 is); a non-integer exponent is e^(exp·ln base) at full precision
+// (bigmath.go).
 
 import (
 	"math"
@@ -26,9 +27,10 @@ import (
 )
 
 type parser struct {
-	toks  []token
-	pos   int
-	depth int
+	toks     []token
+	pos      int
+	depth    int
+	tetSteps int // tetration steps taken so far, at most maxTetSteps
 }
 
 // tetOp is the internal rune for tetration (M4a), produced by resolving the
@@ -186,7 +188,7 @@ func (p *parser) parseTet() (*big.Float, error) {
 		if err != nil {
 			return nil, err
 		}
-		return tetration(base, height)
+		return tetration(base, height, &p.tetSteps)
 	}
 	return base, nil
 }
@@ -267,9 +269,9 @@ func checkRange(v *big.Float) error {
 }
 
 // powBig computes base^exp at fixed precision. An integer exponent uses
-// binary exponentiation (exact for powers of small integers, e.g. 2^80000000
-// is one significant bit); a non-integer exponent is e^(exp·ln base),
-// computed at workPrec and rounded to prec.
+// binary exponentiation (exact while the result fits prec bits, e.g.
+// 2^1000000 is one significant bit); a non-integer exponent is
+// e^(exp·ln base), computed at workPrec and rounded to prec.
 //
 // Undefined cases are errors rather than NaN: a zero base with a negative
 // exponent is a division by zero, and a negative base with a non-integer
@@ -336,9 +338,12 @@ func powBigLn(base, exp *big.Float, lnBase **big.Float) (*big.Float, error) {
 }
 
 // estimatePow rejects base^exp when log2|base^exp| = exp·log2|base| is far
-// outside ±maxMagnitudeBits. The estimate is float64 and only needs to be
-// within a factor of two: anything it lets through is checked exactly by
-// checkRange after computing. base must not be 0 or ±1.
+// outside ±maxMagnitudeBits. The estimate only needs to be within a factor of
+// two: anything it lets through is checked exactly by checkRange after
+// computing. base must not be 0 or ±1.
+//
+// The product is a big.Float because exp may be past float64's range while
+// the result is not: (1+2^-1020)^(2^1024) is about e^16.
 //
 // Because |log2|base|| >= ~2^-1024 for any 1024-bit base other than ±1, a
 // passing exponent has at most ~1050 bits, which bounds the binary
@@ -348,19 +353,18 @@ func estimatePow(base, exp *big.Float) error {
 	e2 := base.MantExp(mant)
 	m, _ := mant.Abs(mant).Float64()
 	lg := float64(e2) + math.Log2(m)
-	if lg == 0 {
-		// |base| is within float64 rounding of 1 but not 1: keep the sign
-		// of log2|base| so a huge exponent still estimates as huge.
-		lg = 0x1p-1030
-		if newBig().Abs(base).Cmp(newBig().SetInt64(1)) < 0 {
-			lg = -lg
-		}
+	if math.Abs(lg) < 0.5 {
+		// Near 1, take log2|base| from |base|-1, which is exact there:
+		// rounding |base| itself to float64 would lose it.
+		d := newBig().Abs(base)
+		d1, _ := d.Sub(d, newBig().SetInt64(1)).Float64()
+		lg = math.Log1p(d1) / math.Ln2
 	}
-	x, _ := exp.Float64() // ±Inf for a huge exponent; lg != 0, so no NaN
-	switch est := x * lg; {
-	case est > 2*maxMagnitudeBits:
+	est := newBig().Mul(exp, big.NewFloat(lg))
+	switch {
+	case est.Cmp(big.NewFloat(2*maxMagnitudeBits)) > 0:
 		return errResultTooLarge
-	case est < -2*maxMagnitudeBits:
+	case est.Cmp(big.NewFloat(-2*maxMagnitudeBits)) < 0:
 		return errResultTooSmall
 	}
 	return nil
@@ -373,18 +377,20 @@ func isOdd(x *big.Float) bool {
 }
 
 // powIntExp computes base^exp for a non-negative integer exp via binary
-// exponentiation. Powers of small integers stay exact because each squaring
-// of a one-bit mantissa remains a one-bit mantissa.
+// exponentiation. Each squaring doubles the relative error so far, so it works
+// with a guard bit per squaring on top of workPrec and rounds to prec once, at
+// the end.
 func powIntExp(base *big.Float, exp *big.Int) *big.Float {
-	result := newBig().SetInt64(1)
-	b := newBig().Set(base)
+	work := uint(workPrec + exp.BitLen())
+	result := new(big.Float).SetPrec(work).SetInt64(1)
+	b := new(big.Float).SetPrec(work).Set(base)
 	for i := 0; i < exp.BitLen(); i++ {
 		if exp.Bit(i) == 1 {
 			result.Mul(result, b)
 		}
 		b.Mul(b, b)
 	}
-	return result
+	return result.SetPrec(prec)
 }
 
 // tetration computes a tet b (M4a, DECISIONS.md): x starts at 1 and is
@@ -397,12 +403,15 @@ func powIntExp(base *big.Float, exp *big.Int) *big.Float {
 //     later step gives the same x (1 tet (10^300) = 1);
 //   - a step that returns x to its value two steps back has entered a
 //     2-cycle, and the answer is whichever of the two values the parity of
-//     the remaining height lands on (0 tet n alternates 1, 0, 1, ...).
+//     the remaining height lands on (0 tet n alternates 1, 0, 1, ...). A
+//     height past 2^prec was rounded and its parity is not known, so there
+//     the answer is errTetParity, unless the two values differ only by
+//     rounding noise.
 //
-// A tower that has done none of these after maxTetSteps steps is
-// errTetSteps: bases near e^(1/e) or e^-e settle (or blow up) too slowly to
-// follow.
-func tetration(a, b *big.Float) (*big.Float, error) {
+// steps counts the steps of every tower in the expression, and going over
+// maxTetSteps is errTetSteps: bases near e^(1/e) or e^-e settle (or blow up)
+// too slowly to follow.
+func tetration(a, b *big.Float, steps *int) (*big.Float, error) {
 	if !b.IsInt() || b.Sign() < 0 {
 		return nil, errTetHeight
 	}
@@ -414,9 +423,10 @@ func tetration(a, b *big.Float) (*big.Float, error) {
 		if h.Cmp(big.NewInt(i)) == 0 {
 			return x, nil
 		}
-		if i == maxTetSteps {
+		if *steps == maxTetSteps {
 			return nil, errTetSteps
 		}
+		*steps++
 		next, err := powBigLn(a, x, &lnA)
 		if err != nil {
 			return nil, err
@@ -427,6 +437,12 @@ func tetration(a, b *big.Float) (*big.Float, error) {
 		if prev != nil && next.Cmp(prev) == 0 {
 			// a tet (i+1) == a tet (i-1): from i-1 on the values alternate
 			// next, x, next, ... so a tet h is next when h-(i+1) is even.
+			if h.BitLen() > prec {
+				d := newBig().Sub(next, x)
+				if d.MantExp(nil) > x.MantExp(nil)-(prec-24) {
+					return nil, errTetParity
+				}
+			}
 			if new(big.Int).Sub(h, big.NewInt(i+1)).Bit(0) == 0 {
 				return next, nil
 			}
